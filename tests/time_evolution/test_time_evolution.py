@@ -6,6 +6,7 @@ import pytest
 
 import pytreenet as ptn
 from pytreenet.time_evolution.time_evolution import (EvoDirection, TimeEvoMode,
+                                                     krylov_exp_action,
                                                      time_evolve)
 from pytreenet.time_evolution.results import Results
 from pytreenet.random import crandn
@@ -288,6 +289,51 @@ def test_module_time_evolve_honours_explicit_options(mode):
     reference = expm(-1j * exponent_mat * dt) @ psi_init.flatten()
     assert shape == found.shape
     np.testing.assert_allclose(found.flatten(), reference, atol=1e-8)
+
+def _ladder(first, second):
+    """Three levels coupled in a row."""
+    return np.array([[0, first, 0], [first, 0, second], [0, second, 0]], dtype=complex)
+
+def _krylov_error(matrix, psi, dt, exp_factor=-1j, **options):
+    found = krylov_exp_action(psi, lambda v: matrix @ v, dt, exp_factor, **options)
+    return np.linalg.norm(found - expm(exp_factor * dt * matrix) @ psi)
+
+@pytest.mark.parametrize("first_times_dt", [np.pi, 2 * np.pi])
+def test_krylov_stop_does_not_rest_on_a_vanishing_coefficient(first_times_dt):
+    """
+    The two-level estimate vanishes at the end of the step although the third level is
+    reached.
+    """
+    psi = np.array([1, 0, 0], dtype=complex)
+    assert _krylov_error(_ladder(first_times_dt, 1.0), psi, 1.0) < 1e-8
+
+@pytest.mark.parametrize("unit", [1e-13, 1e-6, 1e6])
+def test_krylov_does_not_depend_on_the_unit_of_the_generator(unit):
+    """A generator times ``unit`` over ``dt / unit`` is the same evolution."""
+    rng = np.random.default_rng(3)
+    matrix = rng.normal(size=(12, 12)) + 1j * rng.normal(size=(12, 12))
+    matrix = 0.5 * (matrix + matrix.conj().T)
+    psi = rng.normal(size=12) + 1j * rng.normal(size=12)
+    psi /= np.linalg.norm(psi)
+    reference = krylov_exp_action(psi, lambda v: matrix @ v, 0.1, -1j)
+    found = krylov_exp_action(psi, lambda v: unit * (matrix @ v), 0.1 / unit, -1j)
+    np.testing.assert_allclose(found, reference, atol=1e-12)
+
+@pytest.mark.parametrize("matrix, size", [
+    (np.array([[-1000.0, 0.0], [1000.0, 0.0]]), 1.0),
+    (np.array([[0.0, 1.0], [1.0, 0.0]]), 1e-11)])
+def test_krylov_stop_never_rests_on_the_seed_alone(matrix, size):
+    """A decayed or small seed still passes its weight on to the coupled level."""
+    psi = np.array([size, 0.0])
+    error = _krylov_error(matrix, psi, 0.05, exp_factor=1.0, hermitian=False)
+    assert error < 1e-8 * size
+
+def test_krylov_with_a_cancellation_to_rounding_noise():
+    """The seed has eigenvalue zero, so its image is rounding noise."""
+    rng = np.random.default_rng(5)
+    q = np.linalg.qr(rng.normal(size=(6, 6)) + 1j * rng.normal(size=(6, 6)))[0]
+    matrix = q @ np.diag(np.arange(6.0)) @ q.conj().T
+    assert _krylov_error(matrix, q[:, 0].copy(), 0.05) < 1e-12
 
 if __name__ == "__main__":
     unittest.main()

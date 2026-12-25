@@ -693,6 +693,12 @@ def time_evolve(psi: np.ndarray, hamiltonian: np.ndarray,
                             forward=forward, **options_)
 
 
+#: Times of the step, as fractions of it, at which the Krylov stop rule reads the last
+#: coefficient. The second is incommensurate with the first, so a coefficient that is
+#: periodic in time does not vanish at both.
+_KRYLOV_STOP_TIMES = (1.0, (5 ** 0.5 - 1) / 2)
+
+
 def _krylov_small_propagator(t_mat: np.ndarray,
                              time_difference: float,
                              exp_factor: complex,
@@ -757,13 +763,17 @@ def krylov_exp_action(psi: np.ndarray,
     ``hermitian=False`` the general dense exponential of the raw ``T_m`` is used, for a
     genuinely non-Hermitian generator.
 
-    Adaptive depth. The recurrence stops at the smallest depth ``m`` whose
-    a-posteriori residual estimate ``||psi|| |h_{m+1,m}| |[exp(exp_factor dt T_m) e_1]_m|``
-    falls below ``krylov_tol`` (the standard Saad bound), or at the Arnoldi breakdown
-    (the Krylov subspace cannot exceed the ambient dimension, where the propagator is
-    represented exactly) -- so it can never silently under-resolve. ``krylov_tol <= 0``
-    disables the early stop, resolving exactly to breakdown. ``max_krylov_dim`` is an
-    optional hard cap on ``m`` (default: the ambient dimension).
+    Adaptive depth. The recurrence stops at the smallest depth ``m > 1`` whose
+    a-posteriori estimate ``||psi|| max(1, |dt| |h_{m+1,m}|) w_m`` falls below
+    ``krylov_tol``, or at the Arnoldi breakdown (the Krylov subspace cannot exceed the
+    ambient dimension, where the propagator is represented exactly). ``w_m`` is the larger
+    of ``|[exp(exp_factor t T_m) e_1]_m|`` at ``t = dt`` and at a second,
+    incommensurate time of the step: at ``dt`` alone the coefficient can vanish although
+    the next direction is reached. The estimate has no unit, so ``A * c`` over ``dt / c``
+    stops at the same depth, and it is never below the Saad bound
+    ``||psi|| |dt h_{m+1,m}| w_m``. ``krylov_tol <= 0`` disables the early stop, resolving
+    exactly to breakdown. ``max_krylov_dim`` is an optional hard cap on ``m`` (default:
+    the ambient dimension).
     """
     shape = psi.shape
     v0 = np.asarray(psi).reshape(-1)
@@ -776,7 +786,6 @@ def krylov_exp_action(psi: np.ndarray,
     if beta0 == 0.0:
         return np.array(psi, dtype=work_dtype, copy=True)
     max_steps = n if max_krylov_dim is None else min(n, int(max_krylov_dim))
-    breakdown = np.finfo(float).eps * max(n, 1)
     breakdown_rel = 1e-12                              # happy-breakdown relative floor
     q = [v0 / beta0]                                   # q_0 (normalised seed)
     hess = np.zeros((4, 4), dtype=work_dtype)          # Hessenberg buffer, grows on demand
@@ -804,13 +813,16 @@ def krylov_exp_action(psi: np.ndarray,
         # the rounding floor of w, amplifying noise into a spurious direction. That
         # matters for rank-deficient seeds, where a tighter krylov_tol would otherwise
         # inject noise directions that downstream selection mistakes for populated ones.
-        # An absolute floor guards the beta0-scaled case.
-        if beta <= max(breakdown, breakdown_rel * w0_norm):
+        # No absolute floor: beta has the unit of A.
+        if beta <= breakdown_rel * w0_norm:
             break
-        if krylov_tol > 0.0:                           # adaptive Lanczos-exp stop
-            col = _krylov_small_propagator(hess[:m, :m], time_difference, exp_factor,
-                                           hermitian=hermitian)
-            if beta0 * beta * abs(col[m - 1]) < krylov_tol:
+        # Adaptive Lanczos-exp stop. Not at the seed alone: the coupling to the next
+        # direction is real there, whatever is left of the seed.
+        if krylov_tol > 0.0 and m > 1:
+            weight = max(abs(_krylov_small_propagator(hess[:m, :m], part * time_difference,
+                                                      exp_factor, hermitian=hermitian)[m - 1])
+                         for part in _KRYLOV_STOP_TIMES)
+            if beta0 * max(1.0, abs(time_difference) * beta) * weight < krylov_tol:
                 break
         q.append(w / beta)
     coeffs = beta0 * _krylov_small_propagator(hess[:m, :m], time_difference, exp_factor,
